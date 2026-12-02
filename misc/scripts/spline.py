@@ -66,6 +66,24 @@ def dif_mat(size,order):
         k -= 1
     return D[order:,:]
 
+def eta_of(th, B_a, B_b, B_E):
+    """
+    Spline (log expected counts) on the histogram grid, shape (n_a, n_b, n_E), for coefficients th
+    """
+    (n_a, c_a), (n_b, c_b), (n_E, c_E) = B_a.shape, B_b.shape, B_E.shape
+    _ = np.moveaxis((B_a @ th.reshape(c_a,c_b*c_E)).reshape(n_a,c_b,c_E),0,-1)
+    _ = np.moveaxis((B_b @ _.reshape(c_b,c_E*n_a)).reshape(n_b,c_E,n_a),0,-1)
+    return np.moveaxis((B_E @ _.reshape(c_E,n_a*n_b)).reshape(n_E,n_a,n_b),0,-1)
+
+'''
+Penalized Poisson log-likelihood (up to constants) that each Newton step should increase
+'''
+def penalized_loglik(th, B_a, B_b, B_E, Y, Off, Omega, P):
+    eta = eta_of(th, B_a, B_b, B_E)
+    with np.errstate(over='ignore'):
+        mu = np.exp(eta + Off)
+    return np.sum(Omega * (Y * eta - mu)) - 0.5 * th @ (P @ th)
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser('Fitting script')
     parser.add_argument('particles', nargs='+')
@@ -100,7 +118,6 @@ if __name__ == '__main__':
         E_k = np.linspace(log_ens[0],log_ens[-1],c_E - deg + 1)
         E_k = sc.interpolate.interp1d(np.arange(c_E - deg + 1),E_k,bounds_error=False,fill_value='extrapolate')(np.arange(-deg,c_E + 1))
         knots = (a_k, b_k, E_k)
-        theta_0 = np.random.default_rng(250611).random(c_a*c_b*c_E) # Initial guess for spline parameters
 
         ## Make Y matrix of histogram values to fit 
         Y = np.zeros((n_a,n_b,n_E))
@@ -193,8 +210,11 @@ if __name__ == '__main__':
                 samp = Dat[energy].sample(n = test_sample_size)
                 test_sample[:,0,index] = ga(samp.gammaA)
                 test_sample[:,1,index] = gb(samp.gammaB)
-        theta = theta_0
+        # start from the mean count per bin: a random start can overshoot so far on the first Newton
+        # step (where Off and Omega leave few expected counts) that exp(Eta) overflows
+        theta = np.full(c_a*c_b*c_E, np.log(Y.mean()))
         print(f'        S.unique: {np.unique(S)}')
+        obj = penalized_loglik(theta, B_a, B_b, B_E, Y, Off, Omega, P_s)
         # this rescales the coefficients such fitted spline evaluates to log(density)
         coeff_shift = np.einsum('ijk,ai,bj,ck',np.log(S), B_a_pinv, B_b_pinv, B_E_pinv,
                                 optimize=True)
@@ -203,9 +223,7 @@ if __name__ == '__main__':
             i += 1
             print(f'Running iteration {i}...')
             # thetas[:,i] = theta
-            _ = np.moveaxis((B_a @ theta.reshape(c_a,c_b*c_E)).reshape(n_a,c_b,c_E),0,-1)
-            _ = np.moveaxis((B_b @ _.reshape(c_b,c_E*n_a)).reshape(n_b,c_E,n_a),0,-1)
-            Eta = np.moveaxis((B_E @ _.reshape(c_E,n_a*n_b)).reshape(n_E,n_a,n_b),0,-1)
+            Eta = eta_of(theta, B_a, B_b, B_E)
 
             W = np.exp(Eta + Off) * Omega
             # W = np.exp(Eta) * S
@@ -245,8 +263,18 @@ if __name__ == '__main__':
             # res = sc.sparse.linalg.lsqr(BWB_s+P_s,BWz,atol=0,btol=0,conlim=conlim,iter_lim=int(1e6))
             assert np.all(sc.sparse.linalg.eigsh(BWB_s+P_s)[0] > 0)
             res = sc.sparse.linalg.cg(BWB_s+P_s,BWz,theta,rtol=1e-8,maxiter=100000)
-            delta = res[0] - theta
-            theta = res[0]
+            # halve the Newton step until the penalized log-likelihood does not decrease
+            step = res[0] - theta
+            t = 1.
+            while t > 1e-8:
+                new_obj = penalized_loglik(theta + t * step, B_a, B_b, B_E, Y, Off, Omega, P_s)
+                if np.isfinite(new_obj) and new_obj >= obj - 1e-12 * abs(obj):
+                    break
+                t /= 2
+            delta = t * step
+            theta = theta + delta
+            obj = new_obj
+            print(f'        Step size: {t:g}, penalized log-likelihood: {obj:.6e}')
             # print(f'        Least squares R^2: {res[3]:5.3e}')
             print(f'        Convergence / Niterations: {res[1]:}')
             print(f'        Min / max theta: {theta.min()}, {theta.max()}')
@@ -275,5 +303,8 @@ if __name__ == '__main__':
                              fz_weight=args.fz_weight,
                              fz_margin=fz_margin)
 
-            if np.max(np.abs(delta)) < 1e-6:
+            if t <= 1e-8:
+                print('        WARNING: no step increases the penalized log-likelihood; stopping')
+                break
+            if res[1] == 0 and np.max(np.abs(delta)) < 1e-6:
                 break
