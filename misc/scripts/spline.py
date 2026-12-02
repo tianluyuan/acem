@@ -71,6 +71,17 @@ if __name__ == '__main__':
     parser.add_argument('particles', nargs='+')
     parser.add_argument('--show', action='store_true', default=False,
                         help='Show fitted a\', b\' distributions for each E slice')
+    parser.add_argument('--lam', type=float, default=10.,
+                        help='fixed density factor exp(-(a/b)/lam), lam in radiation lengths; a/b is the '
+                             'mean shower depth. Across the data the factor varies by <~3 in ln p, which the '
+                             'spline absorbs; beyond it the density falls off. inf disables it [Default: 10]')
+    parser.add_argument('--fz-weight', type=float, default=100.,
+                        help='Poisson weight of the empty (fake-zero) bins at a\' below the data; '
+                             '1 disables them [Default: 100]')
+    parser.add_argument('--fz-margin', type=float, default=None,
+                        help='fake zeros at a\' < (smallest a\' at that energy) - margin. Smaller margins '
+                             'suppress more of the empty region but can bias the data tail '
+                             '[Default: half the a\' knot spacing, validated on KAON+]')
     args = parser.parse_args()
 
     a_k = np.linspace(ab_min,ab_max,c_a - deg + 1)
@@ -94,12 +105,14 @@ if __name__ == '__main__':
         ## Make Y matrix of histogram values to fit 
         Y = np.zeros((n_a,n_b,n_E))
         S = np.zeros((n_a,n_b,n_E))
+        a_min = np.zeros(n_E) # smallest a' in the data at each energy
         for i in range(n_E):
             df = Dat[energies[i]]
             avals = ga(df.gammaA)
             bvals = gb(df.gammaB)
             Y[:,:,i],_,_ = np.histogram2d(avals,bvals,bins=(bins_a,bins_b))#,density=True)
             S[:,:,i] = len(avals) * (bins_a[1] - bins_a[0]) * (bins_b[1] - bins_b[0])
+            a_min[i] = np.min(avals)
             if args.show:
                 plt.hist2d(avals,bvals,bins=(bins_a,bins_b),#density=True,
                            norm=colors.LogNorm())
@@ -110,6 +123,22 @@ if __name__ == '__main__':
 
         # Make B_i and G(B_i)
         x_a,x_b,x_E = (bins_a[1:] + bins_a[:-1])/2, (bins_b[1:] + bins_b[:-1])/2, log_ens
+
+        # Fixed log-density offset, not part of theta: the depth factor sends p -> 0 at a'=0 and b'=1,
+        # where the mean depth diverges. Being fixed, it keeps the moment conservation of the penalty.
+        Off = maths.log_depth_factor(x_a[:,None], x_b[None,:], args.lam)[:,:,None]
+
+        # Fake zeros: up-weighted empty bins below the data's a' push the extrapolated density to ~0.
+        # They share basis functions with the data, but their pull scales with the (small) predicted
+        # counts there; the default margin left the KAON+ fit and moments unchanged.
+        fz_margin = 0.5 * (a_k[1] - a_k[0]) if args.fz_margin is None else args.fz_margin
+        Omega = np.ones((n_a,n_b,n_E))
+        if args.fz_weight != 1.:
+            for i in range(n_E):
+                Omega[x_a < a_min[i] - fz_margin, :, i] = args.fz_weight
+            assert np.all(Y[Omega != 1] == 0)
+            print(f'        fake zeros in {np.mean(Omega != 1):.3f} of the bins: weight {args.fz_weight}, '
+                  f'margin {fz_margin:.4f}')
         B_a = np.zeros((n_a,c_a))
         B_b = np.zeros((n_b,c_b))
         B_E = np.zeros((n_E,c_E))
@@ -178,12 +207,12 @@ if __name__ == '__main__':
             _ = np.moveaxis((B_b @ _.reshape(c_b,c_E*n_a)).reshape(n_b,c_E,n_a),0,-1)
             Eta = np.moveaxis((B_E @ _.reshape(c_E,n_a*n_b)).reshape(n_E,n_a,n_b),0,-1)
 
-            W = np.exp(Eta)
+            W = np.exp(Eta + Off) * Omega
             # W = np.exp(Eta) * S
 
             # Z = Eta + np.exp(-Eta)*Y - np.ones_like(Eta)
             ## Make the updated (B.T * W_delta * z)
-            WZ = (Eta - 1) * W + Y
+            WZ = (Eta - 1) * W + Omega * Y
             # WZ = (Eta + Y - np.exp(Eta)) * W # (rev1)
             # WZ = (Eta * S - 1) * np.exp(Eta) + Y # (rev2)
 
@@ -223,7 +252,8 @@ if __name__ == '__main__':
             print(f'        Min / max theta: {theta.min()}, {theta.max()}')
             Bspl = maths.BSpline3D(sc.interpolate.NdBSpline(knots,
                                                             theta.reshape((c_a,c_b,c_E)) - coeff_shift,
-                                                            deg))
+                                                            deg),
+                                   args.lam)
             if perform_likelihood_test:
                 print('    Performing likelihood test...')
                 lls = [likelihood_test(test_sample[:,0,i],test_sample[:,1,i],log_ens[i],Bspl) for i in range(n_E)]
@@ -240,7 +270,10 @@ if __name__ == '__main__':
                              t1=knots[1],
                              t2=knots[2],
                              c=theta.reshape((c_a,c_b,c_E)) - coeff_shift,
-                             k=deg)
+                             k=deg,
+                             lam=args.lam,
+                             fz_weight=args.fz_weight,
+                             fz_margin=fz_margin)
 
             if np.max(np.abs(delta)) < 1e-6:
                 break

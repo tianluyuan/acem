@@ -84,9 +84,48 @@ def b(bprime):
     return np.sqrt(1./bprime-1.)
 
 
+def log_depth_factor(aprime: float | npt.ArrayLike,
+                     bprime: float | npt.ArrayLike,
+                     lam: float) -> np.ndarray:
+    """
+    Log of the fixed factor exp(-(a/b)/lam) that suppresses showers deeper than the data
+
+    Parameters
+    ----------
+    aprime: a' = 1/sqrt(a)
+    bprime: b' = 1/(1+b^2)
+    lam: decay length of the factor in radiation lengths; np.inf disables it
+
+    Returns
+    -------
+    ndarray: -(a/b)/lam, where a/b is the mean shower depth in radiation lengths.
+    -inf at the boundaries a'=0 and b'=1, where the mean depth diverges.
+
+    >>> float(log_depth_factor(0.5, 0.5, 4.))
+    -1.0
+    >>> log_depth_factor(np.array([0., 0.5]), np.array([0.5, 1.]), 10.)
+    array([-inf, -inf])
+    >>> float(log_depth_factor(0.5, 0.5, np.inf))
+    0.0
+    """
+    if not np.isfinite(lam):
+        return np.zeros(np.broadcast(aprime, bprime).shape)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        depth = a(np.asarray(aprime, dtype=float)) / b(np.asarray(bprime, dtype=float))
+    # a'=0 together with b'=0 gives inf/inf; treat it as infinitely deep like the rest of the a'=0 edge
+    return -np.where(np.isnan(depth), np.inf, depth) / lam
+
+
 @dataclass(frozen=True)
 class BSpline3D:
+    """
+    ln pdf(a', b'; logE) as a 3D cubic B-spline, optionally times the fixed factor exp(-(a/b)/lam)
+
+    The factor is not part of the spline coefficients: it is applied on evaluation, integration and
+    sampling. lam = np.inf (the default) disables it.
+    """
     bspl: interpolate.NdBSpline
+    lam: float = np.inf
 
     def __post_init__(self):
         assert np.all([_ == 3 for _ in self.bspl.k])
@@ -187,10 +226,10 @@ class BSpline3D:
 
         Notes
         -----
-        The return values correspond to ln(pdf(a', b'; logE))
+        The return values correspond to ln(pdf(a', b'; logE)), including the fixed depth factor
         """
         A, B, LogE = np.broadcast_arrays(aprime, bprime, logE)
-        return self.bspl(np.asarray([A, B, LogE]).T).T
+        return self.bspl(np.asarray([A, B, LogE]).T).T + log_depth_factor(A, B, self.lam)
 
     def mean(self, logE: float) -> tuple[float, float]:
         """
@@ -214,10 +253,13 @@ class BSpline3D:
         -------
         tuple[float, float]: mode(a', b') for given logE
         """
-        mini = minimize(lambda x: -self.bspl((x[0], x[1], logE)), [0.5, 0.5],
+        def neg_lnpdf(x):
+            return -float(self.__call__(x[0], x[1], logE))
+
+        mini = minimize(neg_lnpdf, [0.5, 0.5],
                         method='Nelder-Mead', bounds=[(0., 1.), (0., 1.)])
         for seed in [[0.99, 0.99],[0.01, 0.01]]:
-            _mini = minimize(lambda x: -self.bspl((x[0], x[1], logE)), seed,
+            _mini = minimize(neg_lnpdf, seed,
                              method='Nelder-Mead', bounds=[(0., 1.), (0., 1.)])
             if _mini.fun < mini.fun:
                 mini = _mini
@@ -269,6 +311,7 @@ class BSpline3D:
         for k, m, n in itertools.product(*[range(4)]*3):
             Z += np.tile(self.c_poly[:,:,E_i-1,k,m,n].reshape((self.c_poly.shape[0],self.c_poly.shape[1],1,1)),(1,1,num_quad_nodes,num_quad_nodes)) \
                 * X_quad**k * Y_quad**m * logE**n
+        Z += log_depth_factor(X_quad, Y_quad, self.lam)
 
         alpha, beta = moment
         moment_kernel = (X_quad**alpha) * (Y_quad**beta)
@@ -357,11 +400,12 @@ class BSpline3D:
             nodes_ = nodes_1d.reshape(1, num_quad_nodes, 1)
             nodesT_ = nodes_1d.reshape(1, 1, num_quad_nodes)
             Z = np.zeros([Coefs_abE.shape[0], num_quad_nodes, num_quad_nodes])
+            X = np.tile(nodes_*(h_a-l_a)/2 + (l_a+h_a)/2, (1, 1, num_quad_nodes))
+            Y = np.tile(nodesT_*(h_b-l_b)/2 + (l_b+h_b)/2, (1, num_quad_nodes, 1))
             for k in range(4):
                 for m in range(4):
-                    Z += Coefs_abE[:, :, :, k, m] * \
-                                np.tile((nodes_*(h_a-l_a)/2 + (l_a+h_a)/2)**k, (1, 1, num_quad_nodes)) * \
-                                np.tile((nodesT_*(h_b-l_b)/2 + (l_b+h_b)/2)**m, (1, num_quad_nodes, 1))
+                    Z += Coefs_abE[:, :, :, k, m] * X**k * Y**m
+            Z += log_depth_factor(X, Y, self.lam)
             return np.sum(np.exp(Z) * weights.reshape(1, num_quad_nodes, num_quad_nodes), axis=(-2, -1), keepdims=True) * (h_a-l_a)*(h_b-l_b)/4
         E_i = np.searchsorted(E_k[3:-3], logE, side="right")
         E_i -= (E_i > self.c_poly.shape[2])
@@ -381,10 +425,13 @@ class BSpline3D:
         l_b = np.tile(b_k[3:-4].reshape(1, -1, 1, 1), (CoefsE.shape[0], 1, num_quad_nodes, num_quad_nodes))
         h_b = np.tile(b_k[4:-3].reshape(1, -1, 1, 1), (CoefsE.shape[0], 1, num_quad_nodes, num_quad_nodes))
 
+        X_quad = nodes_array*(h_a-l_a)/2 + (l_a+h_a)/2
+        Y_quad = nodesT_array*(h_b-l_b)/2 + (l_b+h_b)/2
         for k in range(4):
             for m in range(4):
                 Z += np.tile(CoefsE[:, :, k, m].reshape(CoefsE.shape[0], CoefsE.shape[1], 1, 1), (1, 1, num_quad_nodes, num_quad_nodes)) \
-                        * (nodes_array*(h_a-l_a)/2 + (l_a+h_a)/2)**k * (nodesT_array*(h_b-l_b)/2 + (l_b+h_b)/2)**m
+                        * X_quad**k * Y_quad**m
+        Z += log_depth_factor(X_quad, Y_quad, self.lam)
         integrated_grid = np.sum(np.exp(Z) * weights * (a_k[1]-a_k[0])*(b_k[1]-b_k[0])/4, axis=(2, 3))
 
         ranges = np.insert(integrated_grid.reshape(-1).cumsum(), 0, 0)
@@ -458,4 +505,4 @@ class BSpline3D:
             for m in range(4):
                 for n in range(4):
                     Z += self.c_poly[a_i-1,b_i-1,E_i-1,k,m,n] * aprime**k * bprime**m * logE**n
-        return Z
+        return Z + log_depth_factor(aprime, bprime, self.lam)

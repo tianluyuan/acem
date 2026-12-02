@@ -300,7 +300,10 @@ class Parametrization1D(ModelBase):
                 c = theta["c"]
                 t = tuple(theta[f"t{_}"] for _ in range(c.ndim))
                 k = theta["k"]
-                data[FLUKA2PDG[Path(entry.name).stem]] = BSpline3D(interpolate.NdBSpline(t, c, k, extrapolate=False))
+                # optional fixed depth factor exp(-(a/b)/lam); absent in older coefficient files
+                lam = float(theta["lam"]) if "lam" in theta.files else np.inf
+                data[FLUKA2PDG[Path(entry.name).stem]] = BSpline3D(interpolate.NdBSpline(t, c, k, extrapolate=False),
+                                                                   lam)
         return data
 
     LTOTS: dict[int, np.lib.npyio.NpzFile] = load_ltots()
