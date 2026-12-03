@@ -480,12 +480,16 @@ class Parametrization1D(ModelBase):
         
         >>> a = Parametrization1D(media.ICE)
         >>> rng = np.random.default_rng(4)
+        >>> pvals = []
         >>> for pdg in a.THETAS:
         ...     for en in np.linspace(1, 6, 10):
         ...         samp = a.THETAS[pdg].sample(en, 100, random_state=rng)
         ...         lsam = a.THETAS[pdg]._igrid_sample(en, 100, random_state=rng)
-        ...         assert stats.ks_2samp(samp[:,0], lsam[:,0]).pvalue>0.01
-        ...         assert stats.ks_2samp(samp[:,1], lsam[:,1]).pvalue>0.005
+        ...         pvals += [stats.ks_2samp(samp[:, i], lsam[:, i]).pvalue for i in (0, 1)]
+        >>> # one test per particle, energy and parameter: Bonferroni-corrected 1% level, so that
+        >>> # identical samplers fail with < 1% probability
+        >>> bool(min(pvals) > 0.01 / len(pvals))
+        True
         """
         _size = 1 if size is None else size
         # convert once to ensure l_tot and shape come from the same particle (K0 may choose K0_L or K0_S at random)
