@@ -131,7 +131,36 @@ class BSpline3D:
         assert np.all([_ == 3 for _ in self.bspl.k])
         assert len(self.bspl.t) == 3
         assert self.bspl.c.ndim == 3
-        
+
+    @cached_property
+    def logE_range(self) -> tuple[float, float]:
+        """
+        The log10(E [GeV]) interval the spline was fitted on, i.e. the base interval of the energy
+        knots. __call__ returns NaN outside it; the other methods raise ValueError.
+        """
+        E_k = self.bspl.t[2]
+        return float(E_k[3]), float(E_k[-4])
+
+    def check_logE(self, logE: float | npt.ArrayLike) -> None:
+        """
+        Raises ValueError unless every logE lies in logE_range (NaN fails too)
+
+        >>> import numpy as np
+        >>> from scipy import interpolate
+        >>> t = np.arange(-3., 5.)  # base interval [t[3], t[-4]] = [0, 1]
+        >>> s = BSpline3D(interpolate.NdBSpline((t, t, t + 2), np.zeros((4, 4, 4)), 3))
+        >>> s.logE_range
+        (2.0, 3.0)
+        >>> s.check_logE(3.5)
+        Traceback (most recent call last):
+            ...
+        ValueError: logE = 3.5 is outside the fitted range [2, 3] of log10(E [GeV])
+        """
+        lo, hi = self.logE_range
+        logE = np.asarray(logE)
+        if not np.all((logE >= lo) & (logE <= hi)):
+            raise ValueError(f'logE = {logE} is outside the fitted range [{lo:g}, {hi:g}] of log10(E [GeV])')
+
     @cached_property
     def c_poly(self) -> np.ndarray: 
         """
@@ -241,6 +270,7 @@ class BSpline3D:
         -------
         tuple[float, float]: mean(a', b') for given logE
         """
+        self.check_logE(logE)
         return self.integrate_grid(logE, (1, 0)).sum(), self.integrate_grid(logE, (0, 1)).sum()
     
     def mode(self, logE: float):
@@ -253,6 +283,8 @@ class BSpline3D:
         -------
         tuple[float, float]: mode(a', b') for given logE
         """
+        self.check_logE(logE)
+
         def neg_lnpdf(x):
             return -float(self.__call__(x[0], x[1], logE))
 
@@ -286,6 +318,7 @@ class BSpline3D:
         ndarray result where result[i,j,k] is the integral over the intersection of
         the i-th a region, j-th b region, and k-th logE region
         """
+        self.check_logE(logE)
         a_k, b_k, E_k = self.bspl.t
 
         ## create nodes for gaussian quadrature
@@ -334,6 +367,7 @@ class BSpline3D:
         -------
         ndarray of sampled np.array([(a', b')_0, (a', b')_1, ...])
         """
+        self.check_logE(logE)
         if random_state is None:
             random_state = np.random.default_rng()
         
@@ -388,6 +422,7 @@ class BSpline3D:
         -------
         ndarray of sampled np.array([(a', b')_0, ...])
         """
+        self.check_logE(logE)
         if random_state is None:
             random_state = np.random.default_rng()
         ## Create nodes and weights for 2d gaussian quadrature
