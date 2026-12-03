@@ -358,6 +358,21 @@ class Parametrization1D(ModelBase):
     def _shape(self, a: float, b: float) -> rv_frozen:
         return stats.gamma(a, scale=self.medium.lrad / b)
 
+    def _check_energy(self, pdg: int, key: int, energy: float | npt.ArrayLike) -> None:
+        """
+        Raises ValueError if energy [GeV] is outside the range of FLUKA energies the fits for
+        the (already converted) particle code key were made from. Neither the shape spline
+        (NaN outside its range) nor the l_tot polynomials (invalid parameters above 1 PeV
+        for EM) can be extrapolated.
+        """
+        E_k = self.THETAS[key].bspl.t[2]
+        lo, hi = E_k[3], E_k[-4]  # the spline's base interval in log10(E [GeV]), i.e. the data range
+        with np.errstate(divide='ignore', invalid='ignore'):
+            logE = np.log10(energy)
+        if not np.all((logE >= lo) & (logE <= hi)):  # also rejects NaN and E <= 0
+            raise ValueError(f'energy {energy} GeV is outside the fitted range [{10**lo:g}, {10**hi:g}] GeV '
+                             f'for PDG code {pdg}' + ('' if key == pdg else f' (uses the fits for {key})'))
+
     def ltot_dist(self, pdg: int, energy: float) -> rv_frozen:
         """
         Retrieves the ltot distribution for a specified particle
@@ -376,7 +391,7 @@ class Parametrization1D(ModelBase):
         Returns
         -------
         ltot_dist : rv_frozen
-            A frozen skewnormal (EM) or NIG (otherwise) distribution object
+            A frozen NIG (EM) or skewnormal (otherwise) distribution object
 
         
         >>> a = Parametrization1D(media.ICE)
@@ -387,7 +402,13 @@ class Parametrization1D(ModelBase):
         ...         ltot_diff = np.abs(ltot_a - b.ltot_dist(pdg, en).mean())
         ...         assert ltot_diff / ltot_a < 0.26
         """
-        ltpars = self.LTOTS[self._converter(pdg)]
+        key = self._converter(pdg)
+        self._check_energy(pdg, key, energy)
+        return self._ltot_dist(key, energy)
+
+    def _ltot_dist(self, key: int, energy: float) -> rv_frozen:
+        """ltot_dist for an already converted particle code key and a checked energy"""
+        ltpars = self.LTOTS[key]
         # since the fit is performed in log-space, distribution
         # parameters with all-negative values are abs'd and the stored 's'
         # keeps track of the final sign to apply
@@ -431,8 +452,10 @@ class Parametrization1D(ModelBase):
         The shape is taken as the average over parameters a' and b', which differs
         from the average over 1/ltot * dl/dx
         """
-        ap, bp = self.THETAS[self._converter(pdg)].mean(np.log10(energy))
-        return Shower1D(self.ltot_dist(pdg, energy).mean(), self._shape(a(ap), b(bp)))
+        key = self._converter(pdg)
+        self._check_energy(pdg, key, energy)
+        ap, bp = self.THETAS[key].mean(np.log10(energy))
+        return Shower1D(self._ltot_dist(key, energy).mean(), self._shape(a(ap), b(bp)))
     
     def sample(self,
                pdg: int,
@@ -469,8 +492,11 @@ class Parametrization1D(ModelBase):
         ...         assert stats.ks_2samp(samp[:,1], lsam[:,1]).pvalue>0.005
         """
         _size = 1 if size is None else size
-        ltots = self.ltot_dist(pdg, energy).rvs(_size, random_state=self._rng)
-        aps, bps = self.THETAS[self._converter(pdg)].sample(
+        # convert once to ensure l_tot and shape come from the same particle (K0 may choose K0_L or K0_S at random)
+        key = self._converter(pdg)
+        self._check_energy(pdg, key, energy)
+        ltots = self._ltot_dist(key, energy).rvs(_size, random_state=self._rng)
+        aps, bps = self.THETAS[key].sample(
             np.log10(energy),
             _size,
             random_state=self._rng).T

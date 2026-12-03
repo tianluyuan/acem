@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import numpy as np
-from scipy import stats
+from scipy import ndimage, stats
 
 from acem import model
 
@@ -85,6 +85,43 @@ def format_energy(num: float) -> str:
     return f"{coefficient}E{exponent2}"
 
 
+def detached_late_shower(darr: np.ndarray,
+                         max_dip: float=1e-2,
+                         min_sep: float=2000.,
+                         min_frac: float=1e-2) -> np.ndarray:
+    """
+    Flags showers with a detached late component: two peaks more than min_sep [cm] apart,
+    separated by a dip below max_dip times the smaller peak, with at least min_frac of the
+    track length on either side of the dip.
+
+    These appear in FLUKA hadron showers above ~100 TeV at up to ~2e-3, with peaks ~25-35 m
+    apart; ordinary showers pass the cuts at <~3e-5 at any energy. The late component deposits its
+    full energy except in a minority of events, consistent with charmed hadrons that are
+    transported without interacting (PHYSICS CHARMDEC). Its depth does not grow with its energy
+    as physical charm lifetimes would require, so the carrier is unconfirmed; either way no
+    ordinary particle crosses that much ice without interacting.
+    """
+    nzbins = int(darr[0, -6])
+    zwidth = darr[0, -7]
+    prof = darr[:, :nzbins]
+    smooth = ndimage.uniform_filter1d(prof, 5, axis=1, mode='constant')  # 0.5 m for 10 cm bins
+    tot = prof.sum(axis=1, keepdims=True)
+    cfrac = np.cumsum(prof, axis=1) / np.where(tot > 0, tot, 1)
+    max_before = np.maximum.accumulate(smooth, axis=1)
+    max_after = np.maximum.accumulate(smooth[:, ::-1], axis=1)[:, ::-1]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        ratio = smooth / np.minimum(max_before, max_after)
+    ratio = np.where((cfrac >= min_frac) & (cfrac <= 1 - min_frac), ratio, np.inf)
+    # deepest dip, and the highest (smoothed) peak on either side of it
+    split = np.argmin(ratio, axis=1)
+    dip = ratio[np.arange(len(ratio)), split]
+    idx = np.arange(nzbins)
+    before = idx[None, :] < split[:, None]
+    peak1 = np.argmax(np.where(before, smooth, -1), axis=1)
+    peak2 = np.argmax(np.where(before, -1, smooth), axis=1)
+    return (dip < max_dip) & ((peak2 - peak1) * zwidth > min_sep)
+
+
 def load_npy(fpath: str | Path, clean: bool=True) -> np.ndarray:
     a = np.loadtxt(fpath, delimiter=',')
     assert len(np.unique(a[:, -6]) == 1)
@@ -99,7 +136,8 @@ def load_npy(fpath: str | Path, clean: bool=True) -> np.ndarray:
     return a[~np.isnan(a[:, nzbins+2]) &
              (a[:, nzbins+1] >= lo) &
              (a[:, nzbins+1] <= hi) &
-             (w1 < np.nanquantile(w1, 0.998))]
+             (w1 < np.nanquantile(w1, 0.998)) &
+             ~detached_late_shower(a)]
 
 
 def load_csv(fpath: str | Path, clean: bool=True) -> 'pd.DataFrame | pd.Series':
@@ -119,7 +157,8 @@ def load_csv(fpath: str | Path, clean: bool=True) -> 'pd.DataFrame | pd.Series':
     df.dropna(subset='gammaA', inplace=True)
     lo, hi = np.quantile(df['ltot'], [0.005, 1.0])
     w1 = get_wasserstein_dist(df.to_numpy())
-    return df[(df['ltot'] >= lo) & (df['ltot'] <= hi) & (w1 < np.nanquantile(w1, 0.998))]
+    return df[(df['ltot'] >= lo) & (df['ltot'] <= hi) & (w1 < np.nanquantile(w1, 0.998)) &
+              ~detached_late_shower(df.to_numpy())]
 
 
 T = TypeVar('T')
