@@ -6,10 +6,12 @@ import matplotlib.colors as colors
 import argparse
 from acem import maths, util
 from importlib.resources import files, as_file
+from pathlib import Path
 
 ### Fit Parameters
 dif_orders = [3, 3, 3] # order of difference to penalize for smoothing [a,b,E]
-smoothness = [0.1, 0.1, 0.01] # degree of smoothing along each dimension [a,b,E]
+smoothness_had = [0.1, 0.1, 0.01] # degree of smoothing along each dimension [a,b,E], hadron showers
+smoothness_em = [0.01, 0.01, 0.01] # same for ELECTRON and PHOTON, whose narrower a', b' distributions need less
 # c_a = 12 # Number of basis splines along a-dimension
 # c_b = 12 # Number of basis splines along b-dimension
 # c_E = 6 # Number of basis splines along E-dimension
@@ -85,21 +87,28 @@ def penalized_loglik(th, B_a, B_b, B_E, Y, Off, Omega, P):
     return np.sum(Omega * (Y * eta - mu)) - 0.5 * th @ (P @ th)
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser('Fitting script')
+    parser = argparse.ArgumentParser('Fitting script', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument('particles', nargs='+')
     parser.add_argument('--show', action='store_true', default=False,
                         help='Show fitted a\', b\' distributions for each E slice')
     parser.add_argument('--lam', type=float, default=10.,
                         help='fixed density factor exp(-(a/b)/lam), lam in radiation lengths; a/b is the '
                              'mean shower depth. Across the data the factor varies by <~3 in ln p, which the '
-                             'spline absorbs; beyond it the density falls off. inf disables it [Default: 10]')
-    parser.add_argument('--fz-weight', type=float, default=100.,
+                             'spline absorbs; beyond it the density falls off. inf disables it')
+    parser.add_argument('--fz-weight', type=float, default=1e4,
                         help='Poisson weight of the empty (fake-zero) bins at a\' below the data; '
-                             '1 disables them [Default: 100]')
+                             '1 disables them')
     parser.add_argument('--fz-margin', type=float, default=None,
                         help='fake zeros at a\' < (smallest a\' at that energy) - margin. Smaller margins '
-                             'suppress more of the empty region but can bias the data tail '
-                             '[Default: half the a\' knot spacing, validated on KAON+]')
+                             'suppress more of the empty region but can bias the data tail. '
+                             'None means half the a\' knot spacing, validated on KAON+')
+    parser.add_argument('--smoothness', type=float, nargs=3, default=None, metavar=('A', 'B', 'E'),
+                        help=f'penalty weights along a\', b\', log10 E. None means {smoothness_em} for '
+                             f'ELECTRON and PHOTON and {smoothness_had} otherwise')
+    parser.add_argument('--outdir', default=None,
+                        help='write <particle>.npz here instead of acem/resources/theta')
+    parser.add_argument('--tol', type=float, default=1e-6,
+                        help='stop when the largest coefficient change of a Newton step is below this')
     args = parser.parse_args()
 
     a_k = np.linspace(ab_min,ab_max,c_a - deg + 1)
@@ -109,6 +118,9 @@ if __name__ == '__main__':
     a_k = sc.interpolate.interp1d(np.arange(c_a - deg + 1),a_k,bounds_error=False,fill_value='extrapolate')(np.arange(-deg,c_a + 1))
     b_k = sc.interpolate.interp1d(np.arange(c_b - deg + 1),b_k,bounds_error=False,fill_value='extrapolate')(np.arange(-deg,c_b + 1))
     for particle in args.particles:
+        smoothness = args.smoothness if args.smoothness is not None else (
+            smoothness_em if particle in ('ELECTRON', 'PHOTON') else smoothness_had)
+        print(f'{particle}: smoothness {smoothness}')
         Dat = util.load_batch(f'fluka/DataOutputs_{particle}/*.csv',
                               clean=particle not in ('ELECTRON', 'PHOTON'))
         energies = list(Dat.keys())
@@ -274,7 +286,7 @@ if __name__ == '__main__':
             delta = t * step
             theta = theta + delta
             obj = new_obj
-            print(f'        Step size: {t:g}, penalized log-likelihood: {obj:.6e}')
+            print(f'        Step size: {t:g}, penalized log-likelihood: {obj:.6e}, max |delta|: {np.max(np.abs(delta)):.2e}')
             # print(f'        Least squares R^2: {res[3]:5.3e}')
             print(f'        Convergence / Niterations: {res[1]:}')
             print(f'        Min / max theta: {theta.min()}, {theta.max()}')
@@ -289,7 +301,8 @@ if __name__ == '__main__':
 
             if res[1] == 0:
                 print('        Saving coefficients')
-                outf = files("acem") / "resources" / "theta" / f"{particle}.npz"
+                outf = (files("acem") / "resources" / "theta" if args.outdir is None
+                        else Path(args.outdir)) / f"{particle}.npz"
                 with as_file(outf) as fpath:
                     # Shift to convert into a density with coeff_shift
                     # this notation is to match the NdBSpline
@@ -301,10 +314,11 @@ if __name__ == '__main__':
                              k=deg,
                              lam=args.lam,
                              fz_weight=args.fz_weight,
-                             fz_margin=fz_margin)
+                             fz_margin=fz_margin,
+                             smoothness=smoothness)
 
             if t <= 1e-8:
                 print('        WARNING: no step increases the penalized log-likelihood; stopping')
                 break
-            if res[1] == 0 and np.max(np.abs(delta)) < 1e-6:
+            if res[1] == 0 and np.max(np.abs(delta)) < args.tol:
                 break
