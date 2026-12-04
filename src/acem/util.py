@@ -124,17 +124,18 @@ def detached_late_shower(darr: np.ndarray,
 
 def load_npy(fpath: str | Path, clean: bool=True) -> np.ndarray:
     a = np.loadtxt(fpath, delimiter=',')
-    assert len(np.unique(a[:, -6]) == 1)
-    assert len(np.unique(a[:, -7]) == 1)
+    assert len(np.unique(a[:, -6])) == 1, 'showers with different numbers of z bins'
+    assert len(np.unique(a[:, -7])) == 1, 'showers with different z bin widths'
     nzbins = int(a[0, -6])
 
     if not clean:
         return a
 
+    # same cuts in the same order as load_csv: drop failed gamma fits before taking the quantiles
+    a = a[~np.isnan(a[:, nzbins+2])]
     lo, hi = np.quantile(a[:, nzbins+1], [0.005, 1.0])
     w1 = get_wasserstein_dist(a)
-    return a[~np.isnan(a[:, nzbins+2]) &
-             (a[:, nzbins+1] >= lo) &
+    return a[(a[:, nzbins+1] >= lo) &
              (a[:, nzbins+1] <= hi) &
              (w1 < np.nanquantile(w1, 0.998)) &
              ~detached_late_shower(a)]
@@ -166,11 +167,13 @@ def load_batch(pattern: str,
                *args,
                loader: Callable[..., T]=load_csv,
                **kwargs) -> dict[float, T]:
-    fglobs = Path('.').glob(pattern)
-    edict = {float(_.stem.split('_')[-1]):_  for _ in fglobs}
+    edict = {}
+    for fpath in Path('.').glob(pattern):
+        ene = float(fpath.stem.split('_')[-1])
+        if ene in edict:
+            raise RuntimeError(f'Multiple files with identical energies were found: {edict[ene]} and {fpath}')
+        edict[ene] = fpath
     Dat = OrderedDict()
     for ene in sorted(edict.keys()):
-        if ene in Dat:
-            raise RuntimeError('Multiple files with identical energies were found.')
         Dat[ene] = loader(edict[ene], *args, **kwargs)
     return Dat

@@ -1,6 +1,7 @@
 import itertools
 from dataclasses import dataclass
 from functools import cached_property
+from typing import ClassVar
 
 import numpy as np
 import numpy.typing as npt
@@ -126,11 +127,16 @@ class BSpline3D:
     """
     bspl: interpolate.NdBSpline
     lam: float = np.inf
+    # most proposals the rejection sampler draws at once (~10 doubles each, so ~80 MB at peak);
+    # the acceptance rate is only ~1/f_max (f_max up to ~700), so larger samples take several batches
+    MAX_BATCH: ClassVar[int] = 2**20
 
     def __post_init__(self):
         assert np.all([_ == 3 for _ in self.bspl.k])
         assert len(self.bspl.t) == 3
         assert self.bspl.c.ndim == 3
+        # c_poly, integrate_grid and _igrid_sample assume evenly spaced knots, including the exterior ones
+        assert all(np.allclose(np.diff(t), t[1] - t[0]) for t in self.bspl.t), 'knots must be evenly spaced'
 
     @cached_property
     def logE_range(self) -> tuple[float, float]:
@@ -373,14 +379,14 @@ class BSpline3D:
         
         ap, bp = self.mode(logE)
         f_max = np.exp(self.__call__(ap, bp, logE))
-        samples = []
+        samples = [np.empty((0, 2))]  # so that size=0 returns an empty (0, 2) array
         _size = 1 if size is None else size
         current_count = 0
 
         oversample_factor = int(f_max) + 1
         while current_count < _size:
             n_remaining = _size - current_count
-            batch_size = n_remaining * oversample_factor
+            batch_size = min(n_remaining * oversample_factor, self.MAX_BATCH)
 
             x_stars = random_state.uniform(size=batch_size)
             y_stars = random_state.uniform(size=batch_size)

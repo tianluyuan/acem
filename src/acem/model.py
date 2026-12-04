@@ -280,23 +280,26 @@ class Parametrization1D(ModelBase):
     ...         assert np.isclose(bspl.integrate_grid(en).sum(), 1., atol=0.05)
     """
     @staticmethod
-    def load_ltots() -> dict[int, np.lib.npyio.NpzFile]:
+    def load_ltots() -> dict[int, dict[str, np.ndarray]]:
         data = {}
         for entry in (files("acem") / "resources" / "ltot").iterdir():
-            if not entry.is_file():
+            # skip anything but coefficient files (e.g. .DS_Store)
+            if not entry.is_file() or not entry.name.endswith(".npz"):
                 continue
-            with as_file(entry) as fpath:
-                data[FLUKA2PDG[Path(entry.name).stem]] = np.load(fpath)
+            # read the arrays now, so that no file stays open (or is needed after as_file's
+            # temporary copy is removed, for a zipped install)
+            with as_file(entry) as fpath, np.load(fpath) as npz:
+                data[FLUKA2PDG[Path(entry.name).stem]] = dict(npz)
         return data
 
     @staticmethod
     def load_thetas() -> dict[int, BSpline3D]:
         data = {}
         for entry in (files("acem") / "resources" / "theta").iterdir():
-            if not entry.is_file():
+            # skip anything but coefficient files (e.g. .DS_Store)
+            if not entry.is_file() or not entry.name.endswith(".npz"):
                 continue
-            with as_file(entry) as fpath:
-                theta = np.load(fpath)
+            with as_file(entry) as fpath, np.load(fpath) as theta:
                 c = theta["c"]
                 t = tuple(theta[f"t{_}"] for _ in range(c.ndim))
                 k = theta["k"]
@@ -306,7 +309,7 @@ class Parametrization1D(ModelBase):
                                                                    lam)
         return data
 
-    LTOTS: dict[int, np.lib.npyio.NpzFile] = load_ltots()
+    LTOTS: dict[int, dict[str, np.ndarray]] = load_ltots()
     THETAS: dict[int, BSpline3D] = load_thetas()
     # density and nphase used in FLUKA MC
     FLUKA_MEDIUM = media.Medium(0.9216, 1.33)
@@ -475,7 +478,8 @@ class Parametrization1D(ModelBase):
         Returns
         -------
         sample : Shower1D or list[Shower1D]
-            A sample or list of multiple samples (see size above)
+            A sample or list of multiple samples (see size above). ltot is clipped at 0: the
+            fitted ltot_dist has a small tail below 0 at the lowest energies (up to ~1e-4).
 
         
         >>> a = Parametrization1D(media.ICE)
@@ -494,7 +498,8 @@ class Parametrization1D(ModelBase):
         _size = 1 if size is None else size
         # convert once to ensure l_tot and shape come from the same particle (K0 may choose K0_L or K0_S at random)
         key = self._converter(pdg)
-        ltots = self._ltot_dist(key, energy).rvs(_size, random_state=self._rng)
+        # the skewnorm / NIG fits put up to ~1e-4 of the probability below 0 at the lowest energies
+        ltots = np.maximum(self._ltot_dist(key, energy).rvs(_size, random_state=self._rng), 0.)
         aps, bps = self.THETAS[key].sample(
             np.log10(energy),
             _size,
