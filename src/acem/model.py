@@ -280,30 +280,36 @@ class Parametrization1D(ModelBase):
     ...         assert np.isclose(bspl.integrate_grid(en).sum(), 1., atol=0.05)
     """
     @staticmethod
-    def load_ltots() -> dict[int, np.lib.npyio.NpzFile]:
+    def load_ltots() -> dict[int, dict[str, np.ndarray]]:
         data = {}
         for entry in (files("acem") / "resources" / "ltot").iterdir():
-            if not entry.is_file():
+            # skip anything but coefficient files (e.g. .DS_Store)
+            if not entry.is_file() or not entry.name.endswith(".npz"):
                 continue
-            with as_file(entry) as fpath:
-                data[FLUKA2PDG[Path(entry.name).stem]] = np.load(fpath)
+            # read the arrays now, so that no file stays open (or is needed after as_file's
+            # temporary copy is removed, for a zipped install)
+            with as_file(entry) as fpath, np.load(fpath) as npz:
+                data[FLUKA2PDG[Path(entry.name).stem]] = dict(npz)
         return data
 
     @staticmethod
     def load_thetas() -> dict[int, BSpline3D]:
         data = {}
         for entry in (files("acem") / "resources" / "theta").iterdir():
-            if not entry.is_file():
+            # skip anything but coefficient files (e.g. .DS_Store)
+            if not entry.is_file() or not entry.name.endswith(".npz"):
                 continue
-            with as_file(entry) as fpath:
-                theta = np.load(fpath)
+            with as_file(entry) as fpath, np.load(fpath) as theta:
                 c = theta["c"]
                 t = tuple(theta[f"t{_}"] for _ in range(c.ndim))
                 k = theta["k"]
-                data[FLUKA2PDG[Path(entry.name).stem]] = BSpline3D(interpolate.NdBSpline(t, c, k, extrapolate=False))
+                # optional fixed depth factor exp(-(a/b)/lam); absent in older coefficient files
+                lam = float(theta["lam"]) if "lam" in theta.files else np.inf
+                data[FLUKA2PDG[Path(entry.name).stem]] = BSpline3D(interpolate.NdBSpline(t, c, k, extrapolate=False),
+                                                                   lam)
         return data
 
-    LTOTS: dict[int, np.lib.npyio.NpzFile] = load_ltots()
+    LTOTS: dict[int, dict[str, np.ndarray]] = load_ltots()
     THETAS: dict[int, BSpline3D] = load_thetas()
     # density and nphase used in FLUKA MC
     FLUKA_MEDIUM = media.Medium(0.9216, 1.33)
@@ -336,8 +342,6 @@ class Parametrization1D(ModelBase):
         pdg : int
             The PDG (Particle Data Group) identifier of the particle. This integer
             specifies the particle type (e.g., 2112 for neutron, 2212 for proton).
-        energy : float
-            The energy of the particle in GeV
 
         Returns
         -------
@@ -373,7 +377,7 @@ class Parametrization1D(ModelBase):
         Returns
         -------
         ltot_dist : rv_frozen
-            A frozen skewnormal (EM) or NIG (otherwise) distribution object
+            A frozen NIG (EM) or skewnormal (otherwise) distribution object
 
         
         >>> a = Parametrization1D(media.ICE)
@@ -384,7 +388,24 @@ class Parametrization1D(ModelBase):
         ...         ltot_diff = np.abs(ltot_a - b.ltot_dist(pdg, en).mean())
         ...         assert ltot_diff / ltot_a < 0.26
         """
-        ltpars = self.LTOTS[self._converter(pdg)]
+        return self._ltot_dist(self._converter(pdg), energy)
+
+    def _ltot_dist(self, key: int, energy: float) -> rv_frozen:
+        """
+        ltot_dist for an already converted particle code key. All l_tot evaluations go through
+        here, so this is where their energy range is enforced (the shape spline enforces its own).
+
+        Raises ValueError if energy [GeV] is outside the FLUKA energies the fits were made from:
+        the l_tot polynomials cannot be extrapolated (invalid NIG parameters above ~1.5 PeV for
+        EM). They were fitted on the same energies as the shape spline, whose range is used.
+        """
+        lo, hi = self.THETAS[key].logE_range
+        with np.errstate(divide='ignore', invalid='ignore'):
+            logE = np.log10(energy)
+        if not np.all((logE >= lo) & (logE <= hi)):  # also rejects NaN and E <= 0
+            raise ValueError(f'energy {energy} GeV is outside the fitted range [{10**lo:g}, {10**hi:g}] GeV '
+                             f'of the fits for PDG code {key}')
+        ltpars = self.LTOTS[key]
         # since the fit is performed in log-space, distribution
         # parameters with all-negative values are abs'd and the stored 's'
         # keeps track of the final sign to apply
@@ -428,8 +449,10 @@ class Parametrization1D(ModelBase):
         The shape is taken as the average over parameters a' and b', which differs
         from the average over 1/ltot * dl/dx
         """
-        ap, bp = self.THETAS[self._converter(pdg)].mean(np.log10(energy))
-        return Shower1D(self.ltot_dist(pdg, energy).mean(), self._shape(a(ap), b(bp)))
+        key = self._converter(pdg)
+        ltot = self._ltot_dist(key, energy).mean()
+        ap, bp = self.THETAS[key].mean(np.log10(energy))
+        return Shower1D(ltot, self._shape(a(ap), b(bp)))
     
     def sample(self,
                pdg: int,
@@ -453,21 +476,29 @@ class Parametrization1D(ModelBase):
         Returns
         -------
         sample : Shower1D or list[Shower1D]
-            A sample or list of multiple samples (see size above)
+            A sample or list of multiple samples (see size above). ltot is clipped at 0: the
+            fitted ltot_dist has a small tail below 0 at the lowest energies (up to ~1e-4).
 
         
         >>> a = Parametrization1D(media.ICE)
         >>> rng = np.random.default_rng(4)
+        >>> pvals = []
         >>> for pdg in a.THETAS:
         ...     for en in np.linspace(1, 6, 10):
         ...         samp = a.THETAS[pdg].sample(en, 100, random_state=rng)
         ...         lsam = a.THETAS[pdg]._igrid_sample(en, 100, random_state=rng)
-        ...         assert stats.ks_2samp(samp[:,0], lsam[:,0]).pvalue>0.01
-        ...         assert stats.ks_2samp(samp[:,1], lsam[:,1]).pvalue>0.005
+        ...         pvals += [stats.ks_2samp(samp[:, i], lsam[:, i]).pvalue for i in (0, 1)]
+        >>> # one test per particle, energy and parameter: Bonferroni-corrected 1% level, so that
+        >>> # identical samplers fail with < 1% probability
+        >>> bool(min(pvals) > 0.01 / len(pvals))
+        True
         """
         _size = 1 if size is None else size
-        ltots = self.ltot_dist(pdg, energy).rvs(_size, random_state=self._rng)
-        aps, bps = self.THETAS[self._converter(pdg)].sample(
+        # convert once to ensure l_tot and shape come from the same particle (K0 may choose K0_L or K0_S at random)
+        key = self._converter(pdg)
+        # the skewnorm / NIG fits put up to ~1e-4 of the probability below 0 at the lowest energies
+        ltots = np.maximum(self._ltot_dist(key, energy).rvs(_size, random_state=self._rng), 0.)
+        aps, bps = self.THETAS[key].sample(
             np.log10(energy),
             _size,
             random_state=self._rng).T

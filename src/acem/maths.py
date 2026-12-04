@@ -1,6 +1,7 @@
 import itertools
 from dataclasses import dataclass
 from functools import cached_property
+from typing import ClassVar
 
 import numpy as np
 import numpy.typing as npt
@@ -42,7 +43,8 @@ def lin(x, t0, t1):
 
 def aprime(a):
     """
-    Function to transform a into range (0,1)
+    Function to transform a into a' = 1/sqrt(a), which lies in (0, 1] for a >= 1 (as for all the
+    FLUKA showers); a < 1 would give a' > 1
 
     >>> a = np.logspace(0., 6., 100)
     >>> np.all(aprime(a) <= 1.) and np.all(0. < aprime(a))
@@ -84,15 +86,88 @@ def b(bprime):
     return np.sqrt(1./bprime-1.)
 
 
+def log_depth_factor(aprime: float | npt.ArrayLike,
+                     bprime: float | npt.ArrayLike,
+                     lam: float) -> np.ndarray:
+    """
+    Log of the fixed factor exp(-(a/b)/lam) that suppresses showers deeper than the data
+
+    Parameters
+    ----------
+    aprime: a' = 1/sqrt(a)
+    bprime: b' = 1/(1+b^2)
+    lam: decay length of the factor in radiation lengths; np.inf disables it
+
+    Returns
+    -------
+    ndarray: -(a/b)/lam, where a/b is the mean shower depth in radiation lengths.
+    -inf at the boundaries a'=0 and b'=1, where the mean depth diverges.
+
+    >>> float(log_depth_factor(0.5, 0.5, 4.))
+    -1.0
+    >>> log_depth_factor(np.array([0., 0.5]), np.array([0.5, 1.]), 10.)
+    array([-inf, -inf])
+    >>> float(log_depth_factor(0.5, 0.5, np.inf))
+    0.0
+    """
+    if not np.isfinite(lam):
+        return np.zeros(np.broadcast(aprime, bprime).shape)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        depth = a(np.asarray(aprime, dtype=float)) / b(np.asarray(bprime, dtype=float))
+    # a'=0 together with b'=0 gives inf/inf; treat it as infinitely deep like the rest of the a'=0 edge
+    return -np.where(np.isnan(depth), np.inf, depth) / lam
+
+
 @dataclass(frozen=True)
 class BSpline3D:
+    """
+    ln pdf(a', b'; logE) as a 3D cubic B-spline, optionally times the fixed factor exp(-(a/b)/lam)
+
+    The factor is not part of the spline coefficients: it is applied on evaluation, integration and
+    sampling. lam = np.inf (the default) disables it.
+    """
     bspl: interpolate.NdBSpline
+    lam: float = np.inf
+    # most proposals the rejection sampler draws at once (~10 doubles each, so ~80 MB at peak);
+    # the acceptance rate is only ~1/f_max (f_max up to ~700), so larger samples take several batches
+    MAX_BATCH: ClassVar[int] = 2**20
 
     def __post_init__(self):
         assert np.all([_ == 3 for _ in self.bspl.k])
         assert len(self.bspl.t) == 3
         assert self.bspl.c.ndim == 3
-        
+        # c_poly, integrate_grid and _igrid_sample assume evenly spaced knots, including the exterior ones
+        assert all(np.allclose(np.diff(t), t[1] - t[0]) for t in self.bspl.t), 'knots must be evenly spaced'
+
+    @cached_property
+    def logE_range(self) -> tuple[float, float]:
+        """
+        The log10(E [GeV]) interval the spline was fitted on, i.e. the base interval of the energy
+        knots. __call__ returns NaN outside it; the other methods raise ValueError.
+        """
+        E_k = self.bspl.t[2]
+        return float(E_k[3]), float(E_k[-4])
+
+    def check_logE(self, logE: float | npt.ArrayLike) -> None:
+        """
+        Raises ValueError unless every logE lies in logE_range (NaN fails too)
+
+        >>> import numpy as np
+        >>> from scipy import interpolate
+        >>> t = np.arange(-3., 5.)  # base interval [t[3], t[-4]] = [0, 1]
+        >>> s = BSpline3D(interpolate.NdBSpline((t, t, t + 2), np.zeros((4, 4, 4)), 3))
+        >>> s.logE_range
+        (2.0, 3.0)
+        >>> s.check_logE(3.5)
+        Traceback (most recent call last):
+            ...
+        ValueError: logE = 3.5 is outside the fitted range [2, 3] of log10(E [GeV])
+        """
+        lo, hi = self.logE_range
+        logE = np.asarray(logE)
+        if not np.all((logE >= lo) & (logE <= hi)):
+            raise ValueError(f'logE = {logE} is outside the fitted range [{lo:g}, {hi:g}] of log10(E [GeV])')
+
     @cached_property
     def c_poly(self) -> np.ndarray: 
         """
@@ -102,9 +177,7 @@ class BSpline3D:
         coefficients.
 
         c_poly: Array with shape (c_a-3, c_b-3, c_E-3, 4, 4, 4) . 
-        c_poly[i,j,k,q,r,s] is the coeficient on the a**q b**r logE**s term in the space right after knot a_k[i+3], b_k[j+3], and E_k[k+3]
-        BSpline3D object
-
+        c_poly[i,j,k,q,r,s] is the coefficient on the a**q b**r logE**s term in the space right after knot a_k[i+3], b_k[j+3], and E_k[k+3]
         """
         a_k, b_k, E_k = self.bspl.t
 
@@ -187,37 +260,43 @@ class BSpline3D:
 
         Notes
         -----
-        The return values correspond to ln(pdf(a', b'; logE))
+        The return values correspond to ln(pdf(a', b'; logE)), including the fixed depth factor
         """
         A, B, LogE = np.broadcast_arrays(aprime, bprime, logE)
-        return self.bspl(np.asarray([A, B, LogE]).T).T
+        return self.bspl(np.asarray([A, B, LogE]).T).T + log_depth_factor(A, B, self.lam)
 
     def mean(self, logE: float) -> tuple[float, float]:
         """
         Parameters
         ----------
-        logE: primary particle energy in log10(logE [GeV])
+        logE: primary particle energy in log10(E [GeV])
 
         Returns
         -------
         tuple[float, float]: mean(a', b') for given logE
         """
+        self.check_logE(logE)
         return self.integrate_grid(logE, (1, 0)).sum(), self.integrate_grid(logE, (0, 1)).sum()
     
     def mode(self, logE: float):
         """
         Parameters
         ----------
-        logE: primary particle energy in log10(logE [GeV])
+        logE: primary particle energy in log10(E [GeV])
 
         Returns
         -------
         tuple[float, float]: mode(a', b') for given logE
         """
-        mini = minimize(lambda x: -self.bspl((x[0], x[1], logE)), [0.5, 0.5],
+        self.check_logE(logE)
+
+        def neg_lnpdf(x):
+            return -float(self.__call__(x[0], x[1], logE))
+
+        mini = minimize(neg_lnpdf, [0.5, 0.5],
                         method='Nelder-Mead', bounds=[(0., 1.), (0., 1.)])
         for seed in [[0.99, 0.99],[0.01, 0.01]]:
-            _mini = minimize(lambda x: -self.bspl((x[0], x[1], logE)), seed,
+            _mini = minimize(neg_lnpdf, seed,
                              method='Nelder-Mead', bounds=[(0., 1.), (0., 1.)])
             if _mini.fun < mini.fun:
                 mini = _mini
@@ -231,19 +310,22 @@ class BSpline3D:
                        moment: tuple[int, int]=(0,0),
                        num_quad_nodes: int=7) -> np.ndarray:
         """
-        Integrate each region of the spline at a specified energy
-        and return a grid of the integral in each region
+        Integrate the pdf (including the depth factor) over each knot cell in (a', b') at a
+        specified energy and return the grid of the integrals
 
         Parameters
         ----------
-        logE: log10(logE [GeV])
-        num_quad_nodes: number of nodes used for guassian quadrature, [Default = 7]
+        logE: log10(E [GeV])
+        moment: (alpha, beta) to integrate a'**alpha * b'**beta * pdf instead, e.g. (1, 0) for the
+            contribution of each cell to the mean of a' [Default = (0, 0)]
+        num_quad_nodes: number of nodes used for Gaussian quadrature, [Default = 7]
 
         Returns
         -------
-        ndarray result where result[i,j,k] is the integral over the intersection of
-        the i-th a region, j-th b region, and k-th logE region
+        2D ndarray result where result[i,j] is the integral over the i-th a' cell and the
+        j-th b' cell (between consecutive interior knots)
         """
+        self.check_logE(logE)
         a_k, b_k, E_k = self.bspl.t
 
         ## create nodes for gaussian quadrature
@@ -269,6 +351,7 @@ class BSpline3D:
         for k, m, n in itertools.product(*[range(4)]*3):
             Z += np.tile(self.c_poly[:,:,E_i-1,k,m,n].reshape((self.c_poly.shape[0],self.c_poly.shape[1],1,1)),(1,1,num_quad_nodes,num_quad_nodes)) \
                 * X_quad**k * Y_quad**m * logE**n
+        Z += log_depth_factor(X_quad, Y_quad, self.lam)
 
         alpha, beta = moment
         moment_kernel = (X_quad**alpha) * (Y_quad**beta)
@@ -283,7 +366,7 @@ class BSpline3D:
 
         Parameters
         ----------
-        logE: log10(logE [GeV])
+        logE: log10(E [GeV])
         size: number of (a', b') samples to draw
         random_state: random_state state
 
@@ -291,19 +374,20 @@ class BSpline3D:
         -------
         ndarray of sampled np.array([(a', b')_0, (a', b')_1, ...])
         """
+        self.check_logE(logE)
         if random_state is None:
             random_state = np.random.default_rng()
         
         ap, bp = self.mode(logE)
         f_max = np.exp(self.__call__(ap, bp, logE))
-        samples = []
+        samples = [np.empty((0, 2))]  # so that size=0 returns an empty (0, 2) array
         _size = 1 if size is None else size
         current_count = 0
 
         oversample_factor = int(f_max) + 1
         while current_count < _size:
             n_remaining = _size - current_count
-            batch_size = n_remaining * oversample_factor
+            batch_size = min(n_remaining * oversample_factor, self.MAX_BATCH)
 
             x_stars = random_state.uniform(size=batch_size)
             y_stars = random_state.uniform(size=batch_size)
@@ -331,12 +415,12 @@ class BSpline3D:
 
         Parameters
         ----------
-        logE: log10(logE [GeV])
+        logE: log10(E [GeV])
         size: number of (a', b') samples to draw
         random_state: rng state, if None initialize from scratch [Default: None]
         sample_depth: Number of times to divide regions during binary grid sampling.
-                      A sample_depth of n will give a sample precision of of 1/2^n
-                      times the size of each spline region [Default: 10]
+                      A sample_depth of n will give a sample precision of 1/2^n
+                      times the size of each spline region [Default: 7]
         binning_offset: Determines whether to random offset to reduce binning
                         errors [Default: True]
         num_quad_nodes: Number of nodes used for gaussian quadrature [Default: 7]
@@ -345,6 +429,7 @@ class BSpline3D:
         -------
         ndarray of sampled np.array([(a', b')_0, ...])
         """
+        self.check_logE(logE)
         if random_state is None:
             random_state = np.random.default_rng()
         ## Create nodes and weights for 2d gaussian quadrature
@@ -352,16 +437,17 @@ class BSpline3D:
         weights = np.tile(weights_1d, (num_quad_nodes, 1)) * np.tile(weights_1d, (num_quad_nodes, 1)).T
 
         a_k, b_k, E_k = self.bspl.t
-        ## Subrouting to integrate the spline within a specified region
+        ## Subroutine to integrate the spline within a specified region
         def integrate(l_a, h_a, l_b, h_b, Coefs_abE):
             nodes_ = nodes_1d.reshape(1, num_quad_nodes, 1)
             nodesT_ = nodes_1d.reshape(1, 1, num_quad_nodes)
             Z = np.zeros([Coefs_abE.shape[0], num_quad_nodes, num_quad_nodes])
+            X = np.tile(nodes_*(h_a-l_a)/2 + (l_a+h_a)/2, (1, 1, num_quad_nodes))
+            Y = np.tile(nodesT_*(h_b-l_b)/2 + (l_b+h_b)/2, (1, num_quad_nodes, 1))
             for k in range(4):
                 for m in range(4):
-                    Z += Coefs_abE[:, :, :, k, m] * \
-                                np.tile((nodes_*(h_a-l_a)/2 + (l_a+h_a)/2)**k, (1, 1, num_quad_nodes)) * \
-                                np.tile((nodesT_*(h_b-l_b)/2 + (l_b+h_b)/2)**m, (1, num_quad_nodes, 1))
+                    Z += Coefs_abE[:, :, :, k, m] * X**k * Y**m
+            Z += log_depth_factor(X, Y, self.lam)
             return np.sum(np.exp(Z) * weights.reshape(1, num_quad_nodes, num_quad_nodes), axis=(-2, -1), keepdims=True) * (h_a-l_a)*(h_b-l_b)/4
         E_i = np.searchsorted(E_k[3:-3], logE, side="right")
         E_i -= (E_i > self.c_poly.shape[2])
@@ -381,10 +467,13 @@ class BSpline3D:
         l_b = np.tile(b_k[3:-4].reshape(1, -1, 1, 1), (CoefsE.shape[0], 1, num_quad_nodes, num_quad_nodes))
         h_b = np.tile(b_k[4:-3].reshape(1, -1, 1, 1), (CoefsE.shape[0], 1, num_quad_nodes, num_quad_nodes))
 
+        X_quad = nodes_array*(h_a-l_a)/2 + (l_a+h_a)/2
+        Y_quad = nodesT_array*(h_b-l_b)/2 + (l_b+h_b)/2
         for k in range(4):
             for m in range(4):
                 Z += np.tile(CoefsE[:, :, k, m].reshape(CoefsE.shape[0], CoefsE.shape[1], 1, 1), (1, 1, num_quad_nodes, num_quad_nodes)) \
-                        * (nodes_array*(h_a-l_a)/2 + (l_a+h_a)/2)**k * (nodesT_array*(h_b-l_b)/2 + (l_b+h_b)/2)**m
+                        * X_quad**k * Y_quad**m
+        Z += log_depth_factor(X_quad, Y_quad, self.lam)
         integrated_grid = np.sum(np.exp(Z) * weights * (a_k[1]-a_k[0])*(b_k[1]-b_k[0])/4, axis=(2, 3))
 
         ranges = np.insert(integrated_grid.reshape(-1).cumsum(), 0, 0)
@@ -411,7 +500,7 @@ class BSpline3D:
             h_a = np.where(choose_left, m_a, h_a)
 
             m_b = (l_b + h_b)/2
-            # Integrate above and bellow
+            # Integrate above and below
             Z_bottom = integrate(l_a, h_a, l_b, m_b, Coefs_abE)
             Z_top = integrate(l_a, h_a, m_b, h_b, Coefs_abE)
             choose_bottom = random_state.random(size=(_size, 1, 1)) < (Z_bottom / (Z_bottom + Z_top))
@@ -458,4 +547,4 @@ class BSpline3D:
             for m in range(4):
                 for n in range(4):
                     Z += self.c_poly[a_i-1,b_i-1,E_i-1,k,m,n] * aprime**k * bprime**m * logE**n
-        return Z
+        return Z + log_depth_factor(aprime, bprime, self.lam)

@@ -1,20 +1,25 @@
 #!/usr/bin/env python
 # coding: utf-8
+import argparse
 import numpy as np
-import sys
-from matplotlib import pyplot as plt
+from matplotlib import colors, pyplot as plt
 from acem.model import Parametrization1D, RWParametrization1D
 from acem import util
 from acem.pdg import PDG2FLUKA
 
 
 if __name__=='__main__':
-    logE = float(sys.argv[1])
-    try:
-        seed = int(sys.argv[2])
-    except IndexError:
-        seed = None
-    rng = np.random.default_rng(seed)
+    parser = argparse.ArgumentParser(description='Compare the ltot and shape fits with the FLUKA data at one energy',
+                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument('logE', type=float, help='log10 of the energy in GeV')
+    parser.add_argument('seed', type=int, nargs='?', default=None, help='random seed')
+    parser.add_argument('--logz', action='store_true',
+                        help='log color scale for the shape PDF, floored at --zfloor times the peak')
+    parser.add_argument('--zfloor', type=float, default=1e-10,
+                        help='lowest PDF value on the log color scale, relative to the peak')
+    args = parser.parse_args()
+    logE = args.logE
+    rng = np.random.default_rng(args.seed)
     curr = Parametrization1D(Parametrization1D.FLUKA_MEDIUM, random_state=rng)
     prev = RWParametrization1D(Parametrization1D.FLUKA_MEDIUM, random_state=rng)
 
@@ -51,9 +56,16 @@ if __name__=='__main__':
         Z= curr.THETAS[pdg](X, Y, logE)
 
         plt.figure(figsize=(8, 6))
-        plot = plt.pcolormesh(X, Y, np.exp(Z), cmap='viridis', shading='auto')
+        pdf = np.exp(Z)
+        vmax = np.nanmax(pdf)
+        # values below the floor of the log scale (and the zeros / NaN where the depth factor vanishes)
+        # are drawn in the lowest color
+        cmap = plt.get_cmap('viridis').with_extremes(under=plt.get_cmap('viridis')(0.),
+                                                     bad=plt.get_cmap('viridis')(0.))
+        norm = colors.LogNorm(vmin=args.zfloor * vmax, vmax=vmax) if args.logz else colors.Normalize(vmin=0., vmax=vmax)
+        plot = plt.pcolormesh(X, Y, pdf, cmap=cmap, shading='auto', norm=norm)
 
-        cbar = plt.colorbar(plot, ax=plt.gca(), label='PDF')
+        cbar = plt.colorbar(plot, ax=plt.gca(), label='PDF', extend='min' if args.logz else 'neither')
 
         plt.plot(*curr.THETAS[pdg].sample(logE,40,random_state=rng).T,
                  'k.',
