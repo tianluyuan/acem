@@ -342,8 +342,6 @@ class Parametrization1D(ModelBase):
         pdg : int
             The PDG (Particle Data Group) identifier of the particle. This integer
             specifies the particle type (e.g., 2112 for neutron, 2212 for proton).
-        energy : float
-            The energy of the particle in GeV
 
         Returns
         -------

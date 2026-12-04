@@ -43,7 +43,8 @@ def lin(x, t0, t1):
 
 def aprime(a):
     """
-    Function to transform a into range (0,1)
+    Function to transform a into a' = 1/sqrt(a), which lies in (0, 1] for a >= 1 (as for all the
+    FLUKA showers); a < 1 would give a' > 1
 
     >>> a = np.logspace(0., 6., 100)
     >>> np.all(aprime(a) <= 1.) and np.all(0. < aprime(a))
@@ -176,9 +177,7 @@ class BSpline3D:
         coefficients.
 
         c_poly: Array with shape (c_a-3, c_b-3, c_E-3, 4, 4, 4) . 
-        c_poly[i,j,k,q,r,s] is the coeficient on the a**q b**r logE**s term in the space right after knot a_k[i+3], b_k[j+3], and E_k[k+3]
-        BSpline3D object
-
+        c_poly[i,j,k,q,r,s] is the coefficient on the a**q b**r logE**s term in the space right after knot a_k[i+3], b_k[j+3], and E_k[k+3]
         """
         a_k, b_k, E_k = self.bspl.t
 
@@ -270,7 +269,7 @@ class BSpline3D:
         """
         Parameters
         ----------
-        logE: primary particle energy in log10(logE [GeV])
+        logE: primary particle energy in log10(E [GeV])
 
         Returns
         -------
@@ -283,7 +282,7 @@ class BSpline3D:
         """
         Parameters
         ----------
-        logE: primary particle energy in log10(logE [GeV])
+        logE: primary particle energy in log10(E [GeV])
 
         Returns
         -------
@@ -311,18 +310,20 @@ class BSpline3D:
                        moment: tuple[int, int]=(0,0),
                        num_quad_nodes: int=7) -> np.ndarray:
         """
-        Integrate each region of the spline at a specified energy
-        and return a grid of the integral in each region
+        Integrate the pdf (including the depth factor) over each knot cell in (a', b') at a
+        specified energy and return the grid of the integrals
 
         Parameters
         ----------
-        logE: log10(logE [GeV])
-        num_quad_nodes: number of nodes used for guassian quadrature, [Default = 7]
+        logE: log10(E [GeV])
+        moment: (alpha, beta) to integrate a'**alpha * b'**beta * pdf instead, e.g. (1, 0) for the
+            contribution of each cell to the mean of a' [Default = (0, 0)]
+        num_quad_nodes: number of nodes used for Gaussian quadrature, [Default = 7]
 
         Returns
         -------
-        ndarray result where result[i,j,k] is the integral over the intersection of
-        the i-th a region, j-th b region, and k-th logE region
+        2D ndarray result where result[i,j] is the integral over the i-th a' cell and the
+        j-th b' cell (between consecutive interior knots)
         """
         self.check_logE(logE)
         a_k, b_k, E_k = self.bspl.t
@@ -365,7 +366,7 @@ class BSpline3D:
 
         Parameters
         ----------
-        logE: log10(logE [GeV])
+        logE: log10(E [GeV])
         size: number of (a', b') samples to draw
         random_state: random_state state
 
@@ -414,12 +415,12 @@ class BSpline3D:
 
         Parameters
         ----------
-        logE: log10(logE [GeV])
+        logE: log10(E [GeV])
         size: number of (a', b') samples to draw
         random_state: rng state, if None initialize from scratch [Default: None]
         sample_depth: Number of times to divide regions during binary grid sampling.
-                      A sample_depth of n will give a sample precision of of 1/2^n
-                      times the size of each spline region [Default: 10]
+                      A sample_depth of n will give a sample precision of 1/2^n
+                      times the size of each spline region [Default: 7]
         binning_offset: Determines whether to random offset to reduce binning
                         errors [Default: True]
         num_quad_nodes: Number of nodes used for gaussian quadrature [Default: 7]
@@ -436,7 +437,7 @@ class BSpline3D:
         weights = np.tile(weights_1d, (num_quad_nodes, 1)) * np.tile(weights_1d, (num_quad_nodes, 1)).T
 
         a_k, b_k, E_k = self.bspl.t
-        ## Subrouting to integrate the spline within a specified region
+        ## Subroutine to integrate the spline within a specified region
         def integrate(l_a, h_a, l_b, h_b, Coefs_abE):
             nodes_ = nodes_1d.reshape(1, num_quad_nodes, 1)
             nodesT_ = nodes_1d.reshape(1, 1, num_quad_nodes)
@@ -499,7 +500,7 @@ class BSpline3D:
             h_a = np.where(choose_left, m_a, h_a)
 
             m_b = (l_b + h_b)/2
-            # Integrate above and bellow
+            # Integrate above and below
             Z_bottom = integrate(l_a, h_a, l_b, m_b, Coefs_abE)
             Z_top = integrate(l_a, h_a, m_b, h_b, Coefs_abE)
             choose_bottom = random_state.random(size=(_size, 1, 1)) < (Z_bottom / (Z_bottom + Z_top))
